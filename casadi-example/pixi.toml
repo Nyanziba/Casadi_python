@@ -1,0 +1,16 @@
+[workspace]
+authors = ["Nyanziba <126231924+Nyanziba@users.noreply.github.com>"]
+channels = ["conda-forge"]
+name = "casadi-example"
+platforms = ["osx-arm64"]
+version = "0.1.0"
+
+[tasks]
+
+[dependencies]
+python = ">=3.14.0,<3.15"
+scipy = ">=1.16.3,<2"
+
+[pypi-dependencies]
+casadi = ">=3.7.2, <4"
+matplotlib = ">=3.10.7, <4"
