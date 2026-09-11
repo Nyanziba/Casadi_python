@@ -5,7 +5,8 @@ A*経路計画 → 数理最適化で平滑化 → MPPI経路追従
 import casadi as ca
 import numpy as np
 import matplotlib.pyplot as plt
-from matplotlib.patches import Rectangle, Circle, FancyArrow
+from matplotlib.patches import Rectangle, Circle, FancyArrow, Polygon
+from matplotlib.animation import FuncAnimation, FFMpegWriter
 from collections import deque
 import heapq
 
@@ -20,16 +21,18 @@ print("=" * 70)
 # ============================================================
 # 環境設定: 障害物マップ
 # ============================================================
-GRID_SIZE = 50
-CELL_SIZE = 0.2  # 各セルは0.2m x 0.2m
-MAP_SIZE = GRID_SIZE * CELL_SIZE  # 10m x 10m
+GRID_SIZE =120
+CELL_SIZE = 0.1  # 各セルは0.1m x 0.1m
+MAP_SIZE = GRID_SIZE * CELL_SIZE  # 12m x 12m
 
-# 障害物の定義 (矩形: [x, y, width, height])
+# 障害物の定義 (矩形: x,yは矩形の左下にくる
+# 左下の点からの幅 [x, y, width, heightした方向])
 obstacles_rect = [
-    [2.0, 2.0, 1.5, 1.0],
-    [5.0, 1.0, 1.0, 2.5],
-    [3.0, 6.0, 2.0, 1.5],
-    [7.0, 4.0, 1.2, 2.0],
+    [3.2, 1.2, 4.8, 3.6],
+    [0.0, 0.0, 12.2 ,0.2],
+    [0.0, 0.0, 0.2 ,12.2],
+    [12.0, 0.0, 0.2 ,12.2],
+    [0.0, 6.0, 12.2 ,0.2]
 ]
 
 # 障害物マップの作成
@@ -42,7 +45,7 @@ for ox, oy, w, h in obstacles_rect:
     obstacle_map[y_start:y_end, x_start:x_end] = True
 
 # ロボットの半径を考慮した膨張マップの作成
-ROBOT_RADIUS = 0.38  # ロボットの半径 [m]（メカナムホイールは少し大きめ）
+ROBOT_RADIUS = 0.30  # ロボットの半径 [m]（メカナムホイールは少し大きめ）
 INFLATION_RADIUS = ROBOT_RADIUS + 0.12  # 安全マージン込み [m]
 inflation_cells = int(INFLATION_RADIUS / CELL_SIZE)  # 膨張させるセル数
 
@@ -233,7 +236,7 @@ def mecanum_dynamics(x, u, dt):
     x_next[5] = x[5] + u[2] * dt  # omega
     
     # 速度制約（メカナムの物理的制約）
-    v_max = 1.5  # 最大速度 [m/s]
+    v_max = 3.5  # 最大速度 [m/s]
     omega_max = 2.0  # 最大角速度 [rad/s]
     
     speed = np.sqrt(x_next[3]**2 + x_next[4]**2)
@@ -311,6 +314,7 @@ class MecanumMPPI:
             grid_y = int(x[1] / self.cell_size)
             
             # グリッド範囲内かチェック
+            # inflated_map.shape = (rows, cols) = (y_size, x_size)
             if 0 <= grid_x < self.inflated_map.shape[1] and 0 <= grid_y < self.inflated_map.shape[0]:
                 # 膨張領域にいる場合、非常に大きなコスト
                 if self.inflated_map[grid_y, grid_x]:
@@ -335,29 +339,54 @@ class MecanumMPPI:
         return pos_cost + theta_cost + vel_cost + control_cost + lateral_penalty + obstacle_cost
     
     def rollout(self, x0, U_noisy, target_trajectory, start_idx):
-        """軌道ロールアウト"""
+        """軌道ロールアウト（ゴール到達時の速度制約付き）"""
         x = x0.copy()
         total_cost = 0
+        
+        # ゴール位置
+        goal_pos = target_trajectory[-1, :2]
         
         for t in range(self.H):
             traj_idx = min(start_idx + t, len(target_trajectory) - 1)
             target_state = target_trajectory[traj_idx]
             
             cost_t = self.cost_function(x, U_noisy[t], target_state)
+            
+            # ゴール近傍での速度ペナルティ
+            dist_to_goal = np.linalg.norm(x[:2] - goal_pos)
+            if dist_to_goal < 1.0:  # ゴールから1m以内
+                speed = np.sqrt(x[3]**2 + x[4]**2)
+                # 距離に応じて目標速度を減少
+                target_speed = max(0, dist_to_goal * 0.5)  # 線形減速
+                speed_penalty = 100 * (speed - target_speed)**2
+                cost_t += speed_penalty
+            
             total_cost += cost_t
             
             x = self.dynamics(x, U_noisy[t], self.dt)
         
+        # 終端コスト
         traj_idx = min(start_idx + self.H, len(target_trajectory) - 1)
         target_state = target_trajectory[traj_idx]
         terminal_cost = self.cost_function(x, np.zeros(3), target_state) * 2.5
+        
+        # 終端での速度ペナルティ（より強い制約）
+        dist_to_goal = np.linalg.norm(x[:2] - goal_pos)
+        if dist_to_goal < 0.5:
+            speed = np.sqrt(x[3]**2 + x[4]**2)
+            terminal_cost += 200 * speed**2  # 速度を強制的にゼロに
+        
         total_cost += terminal_cost
         
         return total_cost
     
     def compute_control(self, x0, target_trajectory, current_idx):
-        """制御入力計算"""
+        """制御入力計算（ゴール到達時の減速制約付き）"""
         epsilon = np.random.normal(0, self.sigma, (self.K, self.H, 3))
+        
+        # ゴールまでの距離を計算
+        goal_pos = target_trajectory[-1, :2]
+        dist_to_goal = np.linalg.norm(x0[:2] - goal_pos)
         
         costs = np.zeros(self.K)
         
@@ -389,8 +418,8 @@ print("\n" + "=" * 70)
 print("ステップ1: A*経路計画")
 print("=" * 70)
 
-start_pos = np.array([0.5, 0.5])
-goal_pos = np.array([9.0, 9.0])
+start_pos = np.array([1.0, 1.0])
+goal_pos = np.array([10.0, 1.0])
 
 # 膨張マップを使って経路探索（ロボットの衝突を考慮）
 path_raw = astar(start_pos, goal_pos, inflated_map)
@@ -420,7 +449,7 @@ print("経路最適化完了")
 # 目標軌道作成
 # [x, y, theta, vx_robot, vy_robot, omega]
 target_trajectory = []
-v_desired = 0.55  # メカナムは少し遅め
+v_desired = 5.9  # 目標速度 [m/s] (高速化)
 
 for i in range(len(path_optimized)):
     if i < len(path_optimized) - 1:
@@ -490,7 +519,7 @@ for t in range(T_sim):
     x_current = mecanum_dynamics(x_current, u_opt, mppi.dt)
     
     # メカナムホイールの各輪速度を計算（可視化用）
-    L = 0.3  # ロボット中心から車輪までの距離 [m]
+    L = 0.35  # ロボット中心から車輪までの距離 [m]
     vx, vy, omega = x_current[3], x_current[4], x_current[5]
     wheel_fl = vx - vy - L * omega
     wheel_fr = vx + vy + L * omega
@@ -525,7 +554,7 @@ fig = plt.figure(figsize=(18, 12))
 ax1 = plt.subplot(2, 3, 1)
 
 # 膨張マップを背景に表示
-ax1.imshow(inflated_map.T, origin='lower', extent=[0, MAP_SIZE, 0, MAP_SIZE],
+ax1.imshow(inflated_map, origin='lower', extent=[0, MAP_SIZE, 0, MAP_SIZE],
           cmap='Reds', alpha=0.2, interpolation='nearest')
 
 # 元の障害物
@@ -660,7 +689,189 @@ ax6.grid(True, alpha=0.3)
 plt.tight_layout()
 plt.savefig('06_mecanum_mppi_output.png', dpi=150)
 print("グラフを '06_mecanum_mppi_output.png' に保存しました")
-plt.show()
+plt.close()
+
+# ============================================================
+# アニメーション作成
+# ============================================================
+print("\n" + "=" * 70)
+print("アニメーション作成")
+print("=" * 70)
+
+fig_anim = plt.figure(figsize=(14, 7))
+gs = fig_anim.add_gridspec(1, 2, width_ratios=[1.5, 1])
+ax_main = fig_anim.add_subplot(gs[0])
+ax_wheel = fig_anim.add_subplot(gs[1])
+
+def init_animation():
+    ax_main.clear()
+    ax_wheel.clear()
+    return []
+
+def animate(frame):
+    ax_main.clear()
+    ax_wheel.clear()
+    
+    # === メインプロット ===
+    # 膨張マップ
+    ax_main.imshow(inflated_map, origin='lower', extent=[0, MAP_SIZE, 0, MAP_SIZE],
+                   cmap='Reds', alpha=0.2, interpolation='nearest')
+    
+    # 障害物
+    for ox, oy, w, h in obstacles_rect:
+        rect = Rectangle((ox, oy), w, h, linewidth=1, 
+                         edgecolor='black', facecolor='gray', alpha=0.7)
+        ax_main.add_patch(rect)
+    
+    # 経路
+    ax_main.plot(path_optimized[:, 0], path_optimized[:, 1], 'r-', 
+                linewidth=2, alpha=0.5, label='最適化経路')
+    ax_main.plot(x_history[:frame+1, 0], x_history[:frame+1, 1], 'b-', 
+                linewidth=2, label='実際の軌道')
+    
+    # スタートとゴール
+    ax_main.plot(start_pos[0], start_pos[1], 'go', markersize=12, 
+                markerfacecolor='green', label='スタート')
+    ax_main.plot(goal_pos[0], goal_pos[1], 'r*', markersize=20, 
+                markerfacecolor='red', label='ゴール')
+    
+    # 現在のロボット
+    x_t = x_history[frame, 0]
+    y_t = x_history[frame, 1]
+    theta_t = x_history[frame, 2]
+    
+    # ロボット本体（矩形）
+    robot_length = 0.5
+    robot_width = 0.4
+    corners = np.array([
+        [-robot_length/2, -robot_width/2],
+        [robot_length/2, -robot_width/2],
+        [robot_length/2, robot_width/2],
+        [-robot_length/2, robot_width/2]
+    ])
+    
+    # 回転
+    R = np.array([[np.cos(theta_t), -np.sin(theta_t)],
+                  [np.sin(theta_t), np.cos(theta_t)]])
+    corners_rot = (R @ corners.T).T + np.array([x_t, y_t])
+    
+    from matplotlib.patches import Polygon
+    robot_poly = Polygon(corners_rot, edgecolor='blue', facecolor='cyan', 
+                        alpha=0.3, linewidth=2)
+    ax_main.add_patch(robot_poly)
+    
+    # 向き矢印
+    arrow_len = 0.4
+    ax_main.arrow(x_t, y_t, arrow_len*np.cos(theta_t), arrow_len*np.sin(theta_t),
+                 head_width=0.15, head_length=0.1, fc='blue', ec='blue', linewidth=2)
+    
+    # メカナムホイール表示
+    wheel_positions = np.array([
+        [robot_length/2, robot_width/2],   # FL
+        [robot_length/2, -robot_width/2],  # FR
+        [-robot_length/2, -robot_width/2], # RL
+        [-robot_length/2, robot_width/2]   # RR
+    ])
+    
+    wheel_angles = [np.pi/4, -np.pi/4, -np.pi/4, np.pi/4]  # 45度配置
+    
+    for i, (wp, wa) in enumerate(zip(wheel_positions, wheel_angles)):
+        wp_rot = (R @ wp) + np.array([x_t, y_t])
+        
+        # 車輪の矩形
+        wheel_w = 0.06
+        wheel_h = 0.12
+        wheel_corners = np.array([
+            [-wheel_h/2, -wheel_w/2],
+            [wheel_h/2, -wheel_w/2],
+            [wheel_h/2, wheel_w/2],
+            [-wheel_h/2, wheel_w/2]
+        ])
+        
+        Rw = np.array([[np.cos(theta_t + wa), -np.sin(theta_t + wa)],
+                       [np.sin(theta_t + wa), np.cos(theta_t + wa)]])
+        wheel_corners_rot = (Rw @ wheel_corners.T).T + wp_rot
+        
+        wheel_poly = Polygon(wheel_corners_rot, edgecolor='black', 
+                           facecolor='black', alpha=0.7, linewidth=1)
+        ax_main.add_patch(wheel_poly)
+    
+    # 情報表示
+    time_text = f't = {frame * mppi.dt:.1f}s'
+    pos_text = f'位置: ({x_t:.2f}, {y_t:.2f})'
+    theta_text = f'姿勢: {np.rad2deg(theta_t):.1f}°'
+    goal_dist = np.linalg.norm(np.array([x_t, y_t]) - goal_pos)
+    dist_text = f'ゴールまで: {goal_dist:.2f}m'
+    
+    info_text = f'{time_text}\n{pos_text}\n{theta_text}\n{dist_text}'
+    ax_main.text(0.5, 9.2, info_text, fontsize=10, 
+                bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
+    
+    ax_main.set_xlim(0, MAP_SIZE)
+    ax_main.set_ylim(0, MAP_SIZE)
+    ax_main.set_aspect('equal')
+    ax_main.grid(True, alpha=0.3)
+    ax_main.set_xlabel('X [m]', fontsize=12)
+    ax_main.set_ylabel('Y [m]', fontsize=12)
+    ax_main.set_title('4輪メカナムホイール MPPI制御', fontsize=14, fontweight='bold')
+    ax_main.legend(loc='upper left', fontsize=9)
+    
+    # === 車輪速度プロット ===
+    if frame > 0 and len(wheel_speeds_history) > 0:
+        time_vec = np.arange(min(frame+1, len(wheel_speeds_history))) * mppi.dt
+        ws_data = wheel_speeds_history[:min(frame+1, len(wheel_speeds_history))]
+        
+        ax_wheel.plot(time_vec, ws_data[:, 0], 'r-', linewidth=2, label='FL')
+        ax_wheel.plot(time_vec, ws_data[:, 1], 'g-', linewidth=2, label='FR')
+        ax_wheel.plot(time_vec, ws_data[:, 2], 'b-', linewidth=2, label='RL')
+        ax_wheel.plot(time_vec, ws_data[:, 3], 'm-', linewidth=2, label='RR')
+        
+        ax_wheel.set_xlabel('時間 [s]', fontsize=12)
+        ax_wheel.set_ylabel('車輪速度 [rad/s]', fontsize=12)
+        ax_wheel.set_title('メカナム車輪速度', fontsize=12, fontweight='bold')
+        ax_wheel.legend(loc='best', fontsize=9)
+        ax_wheel.grid(True, alpha=0.3)
+        ax_wheel.set_xlim(0, len(x_history) * mppi.dt)
+    
+    return []
+
+# アニメーション作成（実時間と同期）
+print("アニメーション作成中...")
+
+# フレームレート設定（実時間と同期）
+fps_realtime = 1.0 / mppi.dt  # 10 fps
+playback_speed = 1.0  # 1.0=実時間, 2.0=2倍速, 0.5=スロー
+
+fps = fps_realtime * playback_speed
+interval_ms = 1000.0 / fps
+
+frames = range(0, len(x_history))
+
+print(f"  シミュレーションdt: {mppi.dt}秒")
+print(f"  総フレーム数: {len(x_history)}")
+print(f"  実時間: {len(x_history) * mppi.dt:.1f}秒")
+print(f"  再生速度: {playback_speed}x")
+print(f"  FPS: {fps:.1f}")
+print(f"  動画時間: {len(x_history) / fps:.1f}秒")
+
+anim = FuncAnimation(fig_anim, animate, init_func=init_animation,
+                    frames=frames, interval=interval_ms, blit=False, repeat=True)
+
+# MP4として保存
+try:
+    anim.save('06_mecanum_mppi_animation.mp4', writer='ffmpeg', fps=int(fps), dpi=100)
+    print(f"\nアニメーション保存完了: 06_mecanum_mppi_animation.mp4")
+    print(f"  動画時間 = シミュレーション時間 = {len(x_history) * mppi.dt:.1f}秒")
+except Exception as e:
+    print(f"MP4保存失敗 (ffmpegが必要): {e}")
+    try:
+        # GIFとして保存（低fps）
+        anim.save('06_mecanum_mppi_animation.gif', writer='pillow', fps=int(min(fps, 10)))
+        print(f"\nアニメーション保存完了: 06_mecanum_mppi_animation.gif")
+    except Exception as e2:
+        print(f"GIF保存も失敗: {e2}")
+
+plt.close()
 
 print("\n" + "=" * 70)
 print("4輪メカナムホイールの特徴:")

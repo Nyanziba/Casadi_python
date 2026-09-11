@@ -6,6 +6,7 @@ import casadi as ca
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle, Circle
+from matplotlib.animation import FuncAnimation, FFMpegWriter
 from collections import deque
 import heapq
 
@@ -28,7 +29,7 @@ MAP_SIZE = GRID_SIZE * CELL_SIZE  # 10m x 10m
 obstacles_rect = [
     [2.0, 2.0, 1.5, 1.0],
     [5.0, 1.0, 1.0, 2.5],
-    [3.0, 6.0, 2.0, 1.5],
+    [3.0, 6.0, 1.0, 1.5],
     [7.0, 4.0, 1.2, 2.0],
 ]
 
@@ -42,7 +43,7 @@ for ox, oy, w, h in obstacles_rect:
     obstacle_map[y_start:y_end, x_start:x_end] = True
 
 # ロボットの半径を考慮した膨張マップの作成
-ROBOT_RADIUS = 0.35  # ロボットの半径 [m]（オムニホイールの場合）
+ROBOT_RADIUS = 0.8  # ロボットの半径 [m]（オムニホイールの場合）
 INFLATION_RADIUS = ROBOT_RADIUS + 0.1  # 安全マージン込み [m]
 inflation_cells = int(INFLATION_RADIUS / CELL_SIZE)  # 膨張させるセル数
 
@@ -240,6 +241,10 @@ def omniwheel_dynamics(x, u, dt):
         - 横移動が自由
         - 回転しながら任意方向に移動可能
     """
+    # 速度制限
+    v_max = 1.5  # 最大速度 [m/s]
+    omega_max = 2.0  # 最大角速度 [rad/s]
+    
     x_next = x.copy()
     
     # ロボット座標系の速度を更新
@@ -247,17 +252,26 @@ def omniwheel_dynamics(x, u, dt):
     x_next[4] = x[4] + u[1] * dt  # vy
     x_next[5] = x[5] + u[2] * dt  # omega
     
+    # 速度制限を適用
+    speed = np.sqrt(x_next[3]**2 + x_next[4]**2)
+    if speed > v_max:
+        x_next[3] *= v_max / speed
+        x_next[4] *= v_max / speed
+    
+    if abs(x_next[5]) > omega_max:
+        x_next[5] = np.sign(x_next[5]) * omega_max
+    
     # グローバル座標系での位置を更新
     cos_theta = np.cos(x[2])
     sin_theta = np.sin(x[2])
     
     # ロボット座標系からグローバル座標系への変換
-    vx_global = cos_theta * x[3] - sin_theta * x[4]
-    vy_global = sin_theta * x[3] + cos_theta * x[4]
+    vx_global = cos_theta * x_next[3] - sin_theta * x_next[4]
+    vy_global = sin_theta * x_next[3] + cos_theta * x_next[4]
     
     x_next[0] = x[0] + vx_global * dt  # x
     x_next[1] = x[1] + vy_global * dt  # y
-    x_next[2] = x[2] + x[5] * dt       # theta
+    x_next[2] = x[2] + x_next[5] * dt  # theta
     
     return x_next
 
@@ -310,6 +324,7 @@ class OmniwheelMPPI:
             grid_y = int(x[1] / self.cell_size)
             
             # グリッド範囲内かチェック
+            # inflated_map.shape = (rows, cols) = (y_size, x_size)
             if 0 <= grid_x < self.inflated_map.shape[1] and 0 <= grid_y < self.inflated_map.shape[0]:
                 # 膨張領域にいる場合、非常に大きなコスト
                 if self.inflated_map[grid_y, grid_x]:
@@ -334,9 +349,12 @@ class OmniwheelMPPI:
         return pos_cost + theta_cost + vel_cost + control_cost + obstacle_cost
     
     def rollout(self, x0, U_noisy, target_trajectory, start_idx):
-        """軌道をロールアウトしてコストを計算"""
+        """軌道をロールアウトしてコストを計算（ゴール到達時の速度制約付き）"""
         x = x0.copy()
         total_cost = 0
+        
+        # ゴール位置
+        goal_pos = target_trajectory[-1, :2]
         
         for t in range(self.H):
             # 目標状態の取得
@@ -345,6 +363,16 @@ class OmniwheelMPPI:
             
             # コスト計算
             cost_t = self.cost_function(x, U_noisy[t], target_state)
+            
+            # ゴール近傍での速度ペナルティ
+            dist_to_goal = np.linalg.norm(x[:2] - goal_pos)
+            if dist_to_goal < 1.0:  # ゴールから1m以内
+                speed = np.sqrt(x[3]**2 + x[4]**2)
+                # 距離に応じて目標速度を減少
+                target_speed = max(0, dist_to_goal * 0.5)  # 線形減速
+                speed_penalty = 100 * (speed - target_speed)**2
+                cost_t += speed_penalty
+            
             total_cost += cost_t
             
             # 状態更新
@@ -354,14 +382,25 @@ class OmniwheelMPPI:
         traj_idx = min(start_idx + self.H, len(target_trajectory) - 1)
         target_state = target_trajectory[traj_idx]
         terminal_cost = self.cost_function(x, np.zeros(3), target_state) * 2
+        
+        # 終端での速度ペナルティ（より強い制約）
+        dist_to_goal = np.linalg.norm(x[:2] - goal_pos)
+        if dist_to_goal < 0.5:
+            speed = np.sqrt(x[3]**2 + x[4]**2)
+            terminal_cost += 200 * speed**2  # 速度を強制的にゼロに
+        
         total_cost += terminal_cost
         
         return total_cost
     
     def compute_control(self, x0, target_trajectory, current_idx):
-        """制御入力を計算"""
+        """制御入力を計算（ゴール到達時の減速制約付き）"""
         # ノイズサンプリング
         epsilon = np.random.normal(0, self.sigma, (self.K, self.H, 3))
+        
+        # ゴールまでの距離
+        goal_pos = target_trajectory[-1, :2]
+        dist_to_goal = np.linalg.norm(x0[:2] - goal_pos)
         
         costs = np.zeros(self.K)
         
@@ -429,7 +468,7 @@ print("経路最適化完了")
 # [x, y, theta, vx_robot, vy_robot, omega]
 # 注: vx_robot, vy_robotはロボット座標系での速度
 target_trajectory = []
-v_desired = 0.6  # 目標速度 [m/s]
+v_desired = 1.0  # 目標速度 [m/s] (高速化)
 
 for i in range(len(path_optimized)):
     if i < len(path_optimized) - 1:
@@ -534,7 +573,7 @@ fig, axes = plt.subplots(2, 2, figsize=(16, 14))
 ax = axes[0, 0]
 
 # 膨張マップを背景に表示
-ax.imshow(inflated_map.T, origin='lower', extent=[0, MAP_SIZE, 0, MAP_SIZE],
+ax.imshow(inflated_map, origin='lower', extent=[0, MAP_SIZE, 0, MAP_SIZE],
          cmap='Reds', alpha=0.2, interpolation='nearest')
 
 # 元の障害物
@@ -602,7 +641,140 @@ ax.grid(True, alpha=0.3)
 plt.tight_layout()
 plt.savefig('05_omniwheel_mppi_output.png', dpi=150)
 print("グラフを '05_omniwheel_mppi_output.png' に保存しました")
-plt.show()
+plt.close()
+
+# ============================================================
+# アニメーション作成
+# ============================================================
+print("\n" + "=" * 70)
+print("アニメーション作成")
+print("=" * 70)
+
+fig_anim, ax_anim = plt.subplots(figsize=(10, 10))
+
+def init_animation():
+    ax_anim.clear()
+    ax_anim.set_xlim(0, MAP_SIZE)
+    ax_anim.set_ylim(0, MAP_SIZE)
+    ax_anim.set_aspect('equal')
+    ax_anim.grid(True, alpha=0.3)
+    ax_anim.set_xlabel('X [m]', fontsize=12)
+    ax_anim.set_ylabel('Y [m]', fontsize=12)
+    return []
+
+def animate(frame):
+    ax_anim.clear()
+    
+    # 膨張マップを背景に表示
+    ax_anim.imshow(inflated_map, origin='lower', extent=[0, MAP_SIZE, 0, MAP_SIZE],
+                   cmap='Reds', alpha=0.2, interpolation='nearest')
+    
+    # 障害物
+    for ox, oy, w, h in obstacles_rect:
+        rect = Rectangle((ox, oy), w, h, linewidth=1, 
+                         edgecolor='black', facecolor='gray', alpha=0.7)
+        ax_anim.add_patch(rect)
+    
+    # 最適化経路
+    ax_anim.plot(path_optimized[:, 0], path_optimized[:, 1], 'r-', 
+                linewidth=2, alpha=0.5, label='最適化経路')
+    
+    # 現在までの軌跡
+    ax_anim.plot(x_history[:frame+1, 0], x_history[:frame+1, 1], 'b-', 
+                linewidth=2, label='実際の軌道')
+    
+    # スタートとゴール
+    ax_anim.plot(start_pos[0], start_pos[1], 'go', markersize=12, 
+                markerfacecolor='green', label='スタート')
+    ax_anim.plot(goal_pos[0], goal_pos[1], 'r*', markersize=20, 
+                markerfacecolor='red', label='ゴール')
+    
+    # 現在のロボット位置
+    x_t = x_history[frame, 0]
+    y_t = x_history[frame, 1]
+    theta_t = x_history[frame, 2]
+    
+    # ロボットの円
+    robot_circle = Circle((x_t, y_t), ROBOT_RADIUS, 
+                          edgecolor='blue', facecolor='cyan', 
+                          alpha=0.3, linewidth=2)
+    ax_anim.add_patch(robot_circle)
+    
+    # ロボットの向き
+    arrow_len = 0.3
+    ax_anim.arrow(x_t, y_t, arrow_len*np.cos(theta_t), arrow_len*np.sin(theta_t),
+                 head_width=0.15, head_length=0.1, fc='blue', ec='blue', linewidth=2)
+    
+    # 4輪オムニホイールの車輪表示
+    wheel_offset = ROBOT_RADIUS * 0.7
+    wheel_angles = [np.pi/4, 3*np.pi/4, -3*np.pi/4, -np.pi/4]  # FL, FR, RL, RR
+    
+    for i, angle in enumerate(wheel_angles):
+        wx = x_t + wheel_offset * np.cos(theta_t + angle)
+        wy = y_t + wheel_offset * np.sin(theta_t + angle)
+        ax_anim.plot(wx, wy, 'ko', markersize=8, markerfacecolor='black')
+    
+    # 情報表示
+    time_text = f't = {frame * mppi.dt:.1f}s'
+    pos_text = f'位置: ({x_t:.2f}, {y_t:.2f})'
+    theta_text = f'姿勢: {np.rad2deg(theta_t):.1f}°'
+    goal_dist = np.linalg.norm(np.array([x_t, y_t]) - goal_pos)
+    dist_text = f'ゴールまで: {goal_dist:.2f}m'
+    
+    info_text = f'{time_text}\n{pos_text}\n{theta_text}\n{dist_text}'
+    ax_anim.text(0.5, 9.2, info_text, fontsize=10, 
+                bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
+    
+    ax_anim.set_xlim(0, MAP_SIZE)
+    ax_anim.set_ylim(0, MAP_SIZE)
+    ax_anim.set_aspect('equal')
+    ax_anim.grid(True, alpha=0.3)
+    ax_anim.set_xlabel('X [m]', fontsize=12)
+    ax_anim.set_ylabel('Y [m]', fontsize=12)
+    ax_anim.set_title('4輪オムニホイール MPPI制御', fontsize=14, fontweight='bold')
+    ax_anim.legend(loc='upper left', fontsize=9)
+    
+    return []
+
+# アニメーション作成（実時間と同期）
+print("アニメーション作成中...")
+
+# フレームレート設定（実時間と同期）
+# mppi.dt = 0.1秒なので、10fps で実時間と同じ速度
+# より滑らかにするため、フレーム補間なしで全フレーム使用
+fps_realtime = 1.0 / mppi.dt  # 10 fps
+playback_speed = 1.0  # 1.0=実時間, 2.0=2倍速, 0.5=スロー
+
+fps = fps_realtime * playback_speed
+interval_ms = 1000.0 / fps  # ミリ秒
+
+frames = range(0, len(x_history))
+
+print(f"  シミュレーションdt: {mppi.dt}秒")
+print(f"  総フレーム数: {len(x_history)}")
+print(f"  実時間: {len(x_history) * mppi.dt:.1f}秒")
+print(f"  再生速度: {playback_speed}x")
+print(f"  FPS: {fps:.1f}")
+print(f"  動画時間: {len(x_history) / fps:.1f}秒")
+
+anim = FuncAnimation(fig_anim, animate, init_func=init_animation,
+                    frames=frames, interval=interval_ms, blit=False, repeat=True)
+
+# MP4として保存
+try:
+    anim.save('05_omniwheel_mppi_animation.mp4', writer='ffmpeg', fps=int(fps), dpi=100)
+    print(f"\nアニメーション保存完了: 05_omniwheel_mppi_animation.mp4")
+    print(f"  動画時間 = シミュレーション時間 = {len(x_history) * mppi.dt:.1f}秒")
+except Exception as e:
+    print(f"MP4保存失敗 (ffmpegが必要): {e}")
+    try:
+        # GIFとして保存（低fps）
+        anim.save('05_omniwheel_mppi_animation.gif', writer='pillow', fps=int(min(fps, 10)))
+        print(f"\nアニメーション保存完了: 05_omniwheel_mppi_animation.gif")
+    except Exception as e2:
+        print(f"GIF保存も失敗: {e2}")
+
+plt.close()
 
 print("\n" + "=" * 70)
 print("4輪オムニホイールの特徴:")
